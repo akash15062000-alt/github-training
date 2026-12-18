@@ -1,74 +1,74 @@
-
+                                                                                                                                                
 pipeline {
     agent any
 
     environment {
-        IMAGE_NAME = 'github-training'
+        IMAGE_NAME = 'github-training:ci'
+        CONTAINER_NAME = 'github-training-ci-test'
     }
 
     stages {
         stage('Checkout') {
             steps {
                 checkout scm
-                sh 'git log -1 --oneline'
             }
         }
 
-        stage('Install Dependencies and Test') {
+        stage('Install Dependencies') {
             steps {
                 sh '''
-                    set -eu
                     python3 -m venv .venv
                     .venv/bin/python -m pip install --upgrade pip
-                    .venv/bin/pip install -r requirements.txt
-                    .venv/bin/python -m pytest -v
+                    .venv/bin/python -m pip install -r requirements.txt
                 '''
             }
         }
 
-        stage('Build Docker Image') {
+        stage('Unit Test') {
+    steps {
+        sh '''
+            mkdir -p test-results
+            .venv/bin/python -m pytest -v \
+                --junitxml=test-results/pytest-results.xml
+        '''
+    }
+}
+
+        stage('Docker Build') {
             steps {
-                sh '''
-                    set -eu
-                    docker build \
-                      -t ${IMAGE_NAME}:${BUILD_NUMBER} .
-                '''
+                sh 'docker build -t "$IMAGE_NAME" .'
             }
         }
 
-        stage('Smoke Test') {
+        stage('Container Test') {
             steps {
                 sh '''
                     set -eu
 
-                    CONTAINER_NAME="training-smoke-${BUILD_NUMBER}"
+                    docker rm -f "$CONTAINER_NAME" 2>/dev/null || true
+
+                    docker run -d \
+                        --name "$CONTAINER_NAME" \
+                        -p 127.0.0.1:5001:5000 \
+                        "$IMAGE_NAME"
 
                     cleanup() {
                         docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
                     }
                     trap cleanup EXIT
 
-                    docker run -d \
-                      --name "$CONTAINER_NAME" \
-                      -p 127.0.0.1::5000 \
-                      "${IMAGE_NAME}:${BUILD_NUMBER}"
-
-                    PORT=""
-                    for i in $(seq 1 20); do
-                        PORT=$(docker port "$CONTAINER_NAME" 5000/tcp \
-                          | sed 's/.*://') || true
-
-                        if [ -n "$PORT" ] && \
-                           curl -fsS "http://127.0.0.1:$PORT/health"; then
-                            echo "Smoke test passed"
+                    for attempt in $(seq 1 15); do
+                        if curl --fail --silent \
+                            http://127.0.0.1:5001/health; then
+                            echo "Container health test passed"
                             exit 0
                         fi
 
                         sleep 2
                     done
 
+                    echo "Container health test failed"
                     docker logs "$CONTAINER_NAME"
-                    echo "Smoke test failed"
                     exit 1
                 '''
             }
@@ -76,11 +76,16 @@ pipeline {
     }
 
     post {
+        always {
+            junit allowEmptyResults: true,
+                  testResults: 'test-results/*.xml'
+        }
         success {
-            echo 'CI pipeline passed.'
+            echo 'Unit tests and container test passed!'
         }
         failure {
-            echo 'CI pipeline failed. Check the failed stage and logs.'
+            echo 'Pipeline failed. Check the console output.'
         }
     }
 }
+
